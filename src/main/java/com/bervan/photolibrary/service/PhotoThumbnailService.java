@@ -143,6 +143,10 @@ public class PhotoThumbnailService {
         if (photoId == null || sourceFile == null || !sourceFile.exists()) {
             return null;
         }
+        // AppleDouble sidecars store macOS metadata, not image content.
+        if (sourceFile.getName().startsWith("._")) {
+            return null;
+        }
 
         String storagePath = getThumbnailStoragePath();
         String filename = photoId.toString() + ".jpg";

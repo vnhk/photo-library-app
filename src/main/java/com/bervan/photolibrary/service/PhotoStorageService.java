@@ -117,6 +117,10 @@ public class PhotoStorageService {
                 loadLibraryData(owner.getUsername());
                 for (Metadata metadata : ownerEntry.getValue()) {
                     if (metadata.isDirectory() || "library-data.json".equalsIgnoreCase(metadata.getFilename())) continue;
+                    // AppleDouble sidecars store macOS metadata, not image or video content.
+                    if (metadata.getFilename() != null && metadata.getFilename().startsWith("._")) {
+                        continue;
+                    }
                     String extension = getExtension(metadata.getFilename()).toLowerCase();
                     if (!PHOTO_EXTENSIONS.contains(extension) && !VIDEO_EXTENSIONS.contains(extension)) continue;
                     try {
@@ -141,6 +145,7 @@ public class PhotoStorageService {
 
     private void indexFile(Path file, String storagePath) {
         String filename = file.getFileName().toString();
+        if (filename.startsWith("._")) return;
         String ext = getExtension(filename).toLowerCase();
 
         MediaType mediaType = null;
@@ -158,6 +163,7 @@ public class PhotoStorageService {
 
     private void indexFile(Path file, String storagePath, Metadata meta) {
         String filename = meta.getFilename();
+        if (filename != null && filename.startsWith("._")) return;
         String ext = getExtension(filename).toLowerCase();
         MediaType mediaType = PHOTO_EXTENSIONS.contains(ext) ? MediaType.PHOTO
                 : VIDEO_EXTENSIONS.contains(ext) ? MediaType.VIDEO : null;
