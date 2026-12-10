@@ -5,6 +5,9 @@ import com.bervan.filestorage.model.Metadata;
 import com.bervan.filestorage.service.FileDBStorageService;
 import com.bervan.filestorage.service.FileDiskStorageService;
 import com.bervan.filestorage.service.FileServiceManager;
+import com.bervan.filestorage.service.FileStorageOwnerService;
+import com.bervan.filestorage.service.StartupMetadataLoader;
+import com.bervan.common.user.User;
 import com.bervan.logging.JsonLogger;
 import com.bervan.photolibrary.model.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -38,9 +41,10 @@ public class PhotoStorageService {
     @Value("${photo-library.file-storage-relative-path:/Photo Library}")
     private String photoRelativePath;
 
-    private final Map<UUID, PhotoItem> itemsById = new ConcurrentHashMap<>();
-    private final Map<String, PhotoAlbum> albumsById = new ConcurrentHashMap<>();
-    private PhotoLibraryData libraryData = new PhotoLibraryData();
+    private final Map<UUID, OwnerCache> cachesByOwner = new ConcurrentHashMap<>();
+    private final ThreadLocal<User> startupOwner = new ThreadLocal<>();
+    private final FileStorageOwnerService ownerService;
+    private final StartupMetadataLoader startupMetadataLoader;
 
     private static final Set<String> PHOTO_EXTENSIONS = Set.of(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "tiff"
@@ -53,12 +57,16 @@ public class PhotoStorageService {
                                FileDiskStorageService fileDiskStorageService,
                                FileDBStorageService fileDBStorageService,
                                PhotoThumbnailService thumbnailService,
-                               PhotoMetadataExtractorService extractorService) {
+                               PhotoMetadataExtractorService extractorService,
+                               FileStorageOwnerService ownerService,
+                               StartupMetadataLoader startupMetadataLoader) {
         this.fileServiceManager = fileServiceManager;
         this.fileDiskStorageService = fileDiskStorageService;
         this.fileDBStorageService = fileDBStorageService;
         this.thumbnailService = thumbnailService;
         this.extractorService = extractorService;
+        this.ownerService = ownerService;
+        this.startupMetadataLoader = startupMetadataLoader;
     }
 
     @PostConstruct
@@ -82,7 +90,14 @@ public class PhotoStorageService {
     }
 
     public Path getPhotoLibraryRoot() {
-        return fileDiskStorageService.getFile(getPhotoRelativePath());
+        return fileDiskStorageService.getFile(getPhotoRelativePath(), cache().owner.getUsername());
+    }
+
+    private OwnerCache cache() {
+        User owner = startupOwner.get();
+        if (owner == null) owner = ownerService.currentUser();
+        User resolvedOwner = owner;
+        return cachesByOwner.computeIfAbsent(resolvedOwner.getId(), ignored -> new OwnerCache(resolvedOwner));
     }
 
     private String ensureStoragePathEndsWithSlash(String path) {
@@ -91,59 +106,36 @@ public class PhotoStorageService {
     }
 
     public synchronized void reloadLibrary() {
-        log.info("Starting Photo Library reload from: {}", getPhotoRelativePath());
-        Path root = getPhotoLibraryRoot();
-        String rootDirName = root.getFileName().toString();
-
-        String rootStoragePath = ensureStoragePathEndsWithSlash(getPhotoRelativePath());
-        try {
-            List<Metadata> existing = fileDBStorageService.loadByPathAndFilename("/", rootDirName);
-            boolean onDisk = Files.exists(root);
-
-            if (existing.isEmpty()) {
-                if (!onDisk) {
-                    fileServiceManager.createEmptyDirectory("/", rootDirName);
-                } else {
-                    fileDBStorageService.createEmptyDirectory("/", rootDirName);
+        log.info("Loading Photo Library metadata from database: {}", getPhotoRelativePath());
+        cachesByOwner.clear();
+        Map<User, List<Metadata>> grouped = startupMetadataLoader.load(getPhotoRelativePath());
+        for (Map.Entry<User, List<Metadata>> ownerEntry : grouped.entrySet()) {
+            User owner = ownerEntry.getKey();
+            startupOwner.set(owner);
+            try {
+                OwnerCache ownerCache = cache();
+                loadLibraryData(owner.getUsername());
+                for (Metadata metadata : ownerEntry.getValue()) {
+                    if (metadata.isDirectory() || "library-data.json".equalsIgnoreCase(metadata.getFilename())) continue;
+                    String extension = getExtension(metadata.getFilename()).toLowerCase();
+                    if (!PHOTO_EXTENSIONS.contains(extension) && !VIDEO_EXTENSIONS.contains(extension)) continue;
+                    try {
+                        Path physicalFile = fileDiskStorageService.getFile(
+                                metadata.getPath() + metadata.getFilename(), owner.getUsername());
+                        indexFile(physicalFile, metadata.getPath(), metadata);
+                    } catch (Exception e) {
+                        log.error("Skipping photo metadata {} for storage owner {}: {}", metadata.getId(), owner.getUsername(), e.getMessage(), e);
+                    }
                 }
-            } else if (!onDisk) {
-                fileDiskStorageService.createEmptyDirectory("/", rootDirName);
+                refreshAlbums();
+                log.info("Loaded Photo Library cache for storage owner {}: {} media items, {} albums",
+                        owner.getUsername(), ownerCache.itemsById.size(), ownerCache.albumsById.size());
+            } catch (Exception e) {
+                log.error("Failed to load Photo Library cache for storage owner {}; continuing: {}",
+                        owner.getUsername(), e.getMessage(), e);
+            } finally {
+                startupOwner.remove();
             }
-        } catch (Exception e) {
-            log.warn("Could not ensure root directory {}: {}", rootDirName, e.getMessage());
-        }
-
-        loadLibraryData();
-
-        itemsById.clear();
-        scanDirectoryRecursively(root, rootStoragePath);
-
-        // Populate album items
-        refreshAlbums();
-        log.info("Photo Library reload finished. Indexed {} media items and {} albums.",
-                itemsById.size(), albumsById.size());
-    }
-
-    private void scanDirectoryRecursively(Path dir, String currentStoragePath) {
-        if (!Files.exists(dir)) return;
-
-        try (var stream = Files.list(dir)) {
-            List<Path> entries = stream.collect(Collectors.toList());
-            for (Path entry : entries) {
-                String name = entry.getFileName().toString();
-                if (name.startsWith(".")) continue; // Skip hidden dirs/files (.thumbnails, etc.)
-
-                if (Files.isDirectory(entry)) {
-                    String subStoragePath = ensureStoragePathEndsWithSlash(currentStoragePath + name);
-                    ensureDirectoryMetadata(currentStoragePath, name);
-                    scanDirectoryRecursively(entry, subStoragePath);
-                } else if (Files.isRegularFile(entry)) {
-                    if ("library-data.json".equalsIgnoreCase(name)) continue;
-                    indexFile(entry, currentStoragePath);
-                }
-            }
-        } catch (Exception e) {
-            log.error("Error scanning directory: " + dir, e);
         }
     }
 
@@ -161,9 +153,18 @@ public class PhotoStorageService {
 
         Metadata meta = ensureFileMetadata(storagePath, filename, ext, file);
         if (meta == null || meta.getId() == null) return;
+        indexFile(file, storagePath, meta);
+    }
+
+    private void indexFile(Path file, String storagePath, Metadata meta) {
+        String filename = meta.getFilename();
+        String ext = getExtension(filename).toLowerCase();
+        MediaType mediaType = PHOTO_EXTENSIONS.contains(ext) ? MediaType.PHOTO
+                : VIDEO_EXTENSIONS.contains(ext) ? MediaType.VIDEO : null;
+        if (mediaType == null || meta.getId() == null) return;
 
         UUID id = meta.getId();
-        PhotoCustomMetadata custom = libraryData.getItemMetadata().getOrDefault(id.toString(), new PhotoCustomMetadata());
+        PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().getOrDefault(id.toString(), new PhotoCustomMetadata());
 
         // Extract metadata if needed
         LocalDateTime dateTaken = custom.getCustomDateTaken();
@@ -208,7 +209,7 @@ public class PhotoStorageService {
                 .cameraModel(camera)
                 .build();
 
-        itemsById.put(id, item);
+        cache().itemsById.put(id, item);
     }
 
     private Metadata ensureFileMetadata(String storagePath, String filename, String ext, Path file) {
@@ -230,42 +231,31 @@ public class PhotoStorageService {
         }
     }
 
-    private void ensureDirectoryMetadata(String parentStoragePath, String dirName) {
+    private void loadLibraryData(String ownerUsername) {
+        cache().albumsById.clear();
         try {
-            String cleanParent = ensureStoragePathEndsWithSlash(parentStoragePath);
-            List<Metadata> existing = fileDBStorageService.loadByPathAndFilename(cleanParent, dirName);
-            if (existing.isEmpty()) {
-                fileDBStorageService.createEmptyDirectory(cleanParent, dirName);
-            }
-        } catch (Exception e) {
-            log.warn("Could not ensure directory metadata for {}{}: {}", parentStoragePath, dirName, e.getMessage());
-        }
-    }
-
-    private void loadLibraryData() {
-        albumsById.clear();
-        try {
-            Path file = getPhotoLibraryRoot().resolve("library-data.json");
+            Path file = fileDiskStorageService.getFile(getPhotoRelativePath() + "/library-data.json", ownerUsername);
             if (Files.exists(file)) {
-                this.libraryData = objectMapper.readValue(file.toFile(), PhotoLibraryData.class);
-                if (libraryData.getAlbums() != null) {
-                    for (PhotoAlbum a : libraryData.getAlbums()) {
-                        albumsById.put(a.getId(), a);
+                cache().libraryData = objectMapper.readValue(file.toFile(), PhotoLibraryData.class);
+                if (cache().libraryData.getAlbums() != null) {
+                    for (PhotoAlbum a : cache().libraryData.getAlbums()) {
+                        cache().albumsById.put(a.getId(), a);
                     }
                 }
             } else {
-                this.libraryData = new PhotoLibraryData();
+                cache().libraryData = new PhotoLibraryData();
             }
         } catch (Exception e) {
-            log.error("Failed to load library-data.json, initializing empty: {}", e.getMessage());
-            this.libraryData = new PhotoLibraryData();
+            log.error("Failed to load library-data.json for storage owner {}; initializing empty: {}",
+                    ownerUsername, e.getMessage(), e);
+            cache().libraryData = new PhotoLibraryData();
         }
     }
 
     public synchronized void saveLibraryData() {
         try {
-            this.libraryData.setAlbums(new ArrayList<>(albumsById.values()));
-            byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(this.libraryData);
+            cache().libraryData.setAlbums(new ArrayList<>(cache().albumsById.values()));
+            byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(cache().libraryData);
             saveOrUpdateFile("library-data.json", content, "application/json", "Photo Library Config",
                     getPhotoRelativePath(), getPhotoLibraryRoot());
         } catch (Exception e) {
@@ -300,10 +290,10 @@ public class PhotoStorageService {
     }
 
     private void refreshAlbums() {
-        for (PhotoAlbum album : albumsById.values()) {
+        for (PhotoAlbum album : cache().albumsById.values()) {
             int count = 0;
             UUID coverId = album.getCoverPhotoId();
-            for (PhotoItem item : itemsById.values()) {
+            for (PhotoItem item : cache().itemsById.values()) {
                 if (isItemInAlbum(item, album)) {
                     count++;
                     if (coverId == null && item.getMediaType() == MediaType.PHOTO) {
@@ -335,9 +325,9 @@ public class PhotoStorageService {
     // Public API query methods
 
     public List<PhotoItem> getPhotos(String albumId, String tag, MediaType mediaType, Boolean favorite, String query) {
-        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? albumsById.get(albumId) : null;
+        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? cache().albumsById.get(albumId) : null;
 
-        return itemsById.values().stream()
+        return cache().itemsById.values().stream()
                 .filter(item -> {
                     if (album != null && !isItemInAlbum(item, album)) return false;
                     if (tag != null && !tag.isBlank()) {
@@ -360,17 +350,17 @@ public class PhotoStorageService {
     }
 
     public PhotoItem getPhotoById(UUID id) {
-        return itemsById.get(id);
+        return cache().itemsById.get(id);
     }
 
     public File getPhysicalFile(UUID id) {
-        PhotoItem item = itemsById.get(id);
+        PhotoItem item = cache().itemsById.get(id);
         if (item == null) return null;
-        return fileDiskStorageService.getFile(item.getPath() + item.getFilename()).toFile();
+        return fileDiskStorageService.getFile(item.getPath() + item.getFilename(), cache().owner.getUsername()).toFile();
     }
 
     public byte[] getThumbnail(UUID id) {
-        PhotoItem item = itemsById.get(id);
+        PhotoItem item = cache().itemsById.get(id);
         if (item == null) return null;
         File f = getPhysicalFile(id);
         return thumbnailService.getOrCreateThumbnail(id, f);
@@ -382,12 +372,12 @@ public class PhotoStorageService {
 
     public List<PhotoAlbum> getAlbums() {
         refreshAlbums();
-        return new ArrayList<>(albumsById.values());
+        return new ArrayList<>(cache().albumsById.values());
     }
 
     public PhotoAlbum getAlbumById(String id) {
         refreshAlbums();
-        return albumsById.get(id);
+        return cache().albumsById.get(id);
     }
 
     public synchronized PhotoAlbum saveAlbum(PhotoAlbum album) {
@@ -395,21 +385,21 @@ public class PhotoStorageService {
             album.setId(UUID.randomUUID().toString());
             album.setCreatedAt(LocalDateTime.now());
         }
-        albumsById.put(album.getId(), album);
+        cache().albumsById.put(album.getId(), album);
         saveLibraryData();
         refreshAlbums();
         return album;
     }
 
     public synchronized void deleteAlbum(String id) {
-        if (albumsById.remove(id) != null) {
+        if (cache().albumsById.remove(id) != null) {
             saveLibraryData();
         }
     }
 
     public Map<String, Long> getTagCounts() {
         Map<String, Long> counts = new HashMap<>();
-        for (PhotoItem item : itemsById.values()) {
+        for (PhotoItem item : cache().itemsById.values()) {
             if (item.getTags() != null) {
                 for (String t : item.getTags()) {
                     counts.put(t, counts.getOrDefault(t, 0L) + 1L);
@@ -420,11 +410,11 @@ public class PhotoStorageService {
     }
 
     public synchronized PhotoItem updateTags(UUID id, Set<String> tags) {
-        PhotoItem item = itemsById.get(id);
+        PhotoItem item = cache().itemsById.get(id);
         if (item == null) return null;
         item.setTags(tags);
 
-        PhotoCustomMetadata custom = libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
+        PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
         custom.setTags(tags);
         saveLibraryData();
         refreshAlbums();
@@ -433,14 +423,14 @@ public class PhotoStorageService {
 
     public synchronized void batchUpdateTags(Set<UUID> ids, Set<String> addTags, Set<String> removeTags) {
         for (UUID id : ids) {
-            PhotoItem item = itemsById.get(id);
+            PhotoItem item = cache().itemsById.get(id);
             if (item != null) {
                 Set<String> current = new HashSet<>(item.getTags() != null ? item.getTags() : Set.of());
                 if (addTags != null) current.addAll(addTags);
                 if (removeTags != null) current.removeAll(removeTags);
                 item.setTags(current);
 
-                PhotoCustomMetadata custom = libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
+                PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
                 custom.setTags(current);
             }
         }
@@ -449,12 +439,12 @@ public class PhotoStorageService {
     }
 
     public synchronized PhotoItem toggleFavorite(UUID id) {
-        PhotoItem item = itemsById.get(id);
+        PhotoItem item = cache().itemsById.get(id);
         if (item == null) return null;
         boolean next = !item.isFavorite();
         item.setFavorite(next);
 
-        PhotoCustomMetadata custom = libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
+        PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().computeIfAbsent(id.toString(), k -> new PhotoCustomMetadata());
         custom.setFavorite(next);
         saveLibraryData();
         return item;
@@ -482,11 +472,11 @@ public class PhotoStorageService {
         Path physicalPath = fileDiskStorageService.getFile(savedMeta.getPath() + savedMeta.getFilename());
 
         indexFile(physicalPath, savedMeta.getPath());
-        PhotoItem created = itemsById.get(savedMeta.getId());
+        PhotoItem created = cache().itemsById.get(savedMeta.getId());
 
         if (created != null && initialTags != null && !initialTags.isEmpty()) {
             created.getTags().addAll(initialTags);
-            PhotoCustomMetadata custom = libraryData.getItemMetadata().computeIfAbsent(created.getId().toString(), k -> new PhotoCustomMetadata());
+            PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().computeIfAbsent(created.getId().toString(), k -> new PhotoCustomMetadata());
             custom.setTags(created.getTags());
             saveLibraryData();
         }
@@ -496,11 +486,11 @@ public class PhotoStorageService {
     }
 
     public synchronized void deletePhoto(UUID id) {
-        PhotoItem item = itemsById.remove(id);
+        PhotoItem item = cache().itemsById.remove(id);
         if (item == null) return;
 
-        libraryData.getItemMetadata().remove(id.toString());
-        for (PhotoAlbum a : albumsById.values()) {
+        cache().libraryData.getItemMetadata().remove(id.toString());
+        for (PhotoAlbum a : cache().albumsById.values()) {
             if (a.getPhotoIds() != null) a.getPhotoIds().remove(id);
             if (id.equals(a.getCoverPhotoId())) a.setCoverPhotoId(null);
         }
@@ -528,5 +518,16 @@ public class PhotoStorageService {
     private String sanitizeFileName(String name) {
         if (name == null || name.isBlank()) return "photo_" + System.currentTimeMillis() + ".jpg";
         return name.replaceAll("[^a-zA-Z0-9._\\-\\s]", "_").trim();
+    }
+
+    private static final class OwnerCache {
+        private final User owner;
+        private final Map<UUID, PhotoItem> itemsById = new ConcurrentHashMap<>();
+        private final Map<String, PhotoAlbum> albumsById = new ConcurrentHashMap<>();
+        private PhotoLibraryData libraryData = new PhotoLibraryData();
+
+        private OwnerCache(User owner) {
+            this.owner = owner;
+        }
     }
 }
