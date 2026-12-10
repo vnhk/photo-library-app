@@ -105,6 +105,13 @@ public class PhotoStorageService {
         return path.endsWith("/") ? path : path + "/";
     }
 
+    private boolean isThumbnailStoragePath(String path) {
+        if (path == null) return false;
+        // Thumbnails are internal cache files and must not appear as library media.
+        return Arrays.stream(path.replace('\\', '/').split("/"))
+                .anyMatch(segment -> ".thumbnails".equalsIgnoreCase(segment));
+    }
+
     public synchronized void reloadLibrary() {
         log.info("Loading Photo Library metadata from database: {}", getPhotoRelativePath());
         cachesByOwner.clear();
@@ -116,7 +123,9 @@ public class PhotoStorageService {
                 OwnerCache ownerCache = cache();
                 loadLibraryData(owner.getUsername());
                 for (Metadata metadata : ownerEntry.getValue()) {
-                    if (metadata.isDirectory() || "library-data.json".equalsIgnoreCase(metadata.getFilename())) continue;
+                    if (metadata.isDirectory()
+                            || "library-data.json".equalsIgnoreCase(metadata.getFilename())
+                            || isThumbnailStoragePath(metadata.getPath())) continue;
                     // AppleDouble sidecars store macOS metadata, not image or video content.
                     if (metadata.getFilename() != null && metadata.getFilename().startsWith("._")) {
                         continue;
@@ -144,6 +153,7 @@ public class PhotoStorageService {
     }
 
     private void indexFile(Path file, String storagePath) {
+        if (isThumbnailStoragePath(storagePath)) return;
         String filename = file.getFileName().toString();
         if (filename.startsWith("._")) return;
         String ext = getExtension(filename).toLowerCase();
@@ -162,6 +172,7 @@ public class PhotoStorageService {
     }
 
     private void indexFile(Path file, String storagePath, Metadata meta) {
+        if (isThumbnailStoragePath(storagePath)) return;
         String filename = meta.getFilename();
         if (filename != null && filename.startsWith("._")) return;
         String ext = getExtension(filename).toLowerCase();
