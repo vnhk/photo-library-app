@@ -376,15 +376,14 @@ public class PhotoStorageService {
         return fileDiskStorageService.getFile(item.getPath() + item.getFilename(), cache().owner.getUsername()).toFile();
     }
 
-    public byte[] getThumbnail(UUID id) {
-        PhotoItem item = cache().itemsById.get(id);
-        if (item == null) return null;
-        File f = getPhysicalFile(id);
-        return thumbnailService.getOrCreateThumbnail(id, f);
-    }
-
-    public void saveThumbnail(UUID id, byte[] thumbnailBytes) {
-        thumbnailService.saveThumbnail(id, thumbnailBytes);
+    public List<PhotoThumbnailResult> getThumbnails(List<UUID> ids) {
+        OwnerCache ownerCache = cache();
+        return ids.stream().distinct().limit(10).map(id -> {
+            PhotoItem item = ownerCache.itemsById.get(id);
+            if (item == null) return PhotoThumbnailResult.notFound(id);
+            File source = fileDiskStorageService.getFile(item.getPath() + item.getFilename(), ownerCache.owner.getUsername()).toFile();
+            return thumbnailService.getOrQueueThumbnail(id, source);
+        }).toList();
     }
 
     public List<PhotoAlbum> getAlbums() {

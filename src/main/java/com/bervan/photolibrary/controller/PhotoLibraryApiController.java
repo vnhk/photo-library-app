@@ -171,23 +171,13 @@ public class PhotoLibraryApiController {
         }
     }
 
-    @GetMapping("/{id}/thumbnail")
-    public ResponseEntity<byte[]> getThumbnail(@PathVariable UUID id) {
-        byte[] thumb = photoStorageService.getThumbnail(id);
-        if (thumb == null) {
-            return ResponseEntity.notFound().build();
-        }
-        return ResponseEntity.ok()
-                .contentType(org.springframework.http.MediaType.IMAGE_JPEG)
-                .header(HttpHeaders.CACHE_CONTROL, "max-age=604800, public")
-                .body(thumb);
+    @GetMapping("/thumbnails/batch")
+    public ResponseEntity<List<com.bervan.photolibrary.model.PhotoThumbnailResult>> getThumbnails(
+            @RequestParam List<UUID> ids) {
+        if (ids.size() > 10) return ResponseEntity.badRequest().build();
+        return ResponseEntity.ok(photoStorageService.getThumbnails(ids));
     }
 
-    @PostMapping("/{id}/thumbnail")
-    public ResponseEntity<Void> uploadThumbnail(@PathVariable UUID id, @RequestBody byte[] bytes) {
-        photoStorageService.saveThumbnail(id, bytes);
-        return ResponseEntity.ok().build();
-    }
 
     @PostMapping("/upload")
     public ResponseEntity<PhotoItem> uploadPhoto(
