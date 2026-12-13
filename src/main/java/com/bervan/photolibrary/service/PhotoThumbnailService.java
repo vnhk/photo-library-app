@@ -6,9 +6,16 @@ import com.bervan.filestorage.service.FileDBStorageService;
 import com.bervan.filestorage.service.FileDiskStorageService;
 import com.bervan.filestorage.service.FileServiceManager;
 import com.bervan.logging.JsonLogger;
+import com.bervan.photolibrary.queue.PhotoThumbnailJob;
+import com.bervan.photolibrary.queue.PhotoThumbnailQueueConfig;
 import net.coobird.thumbnailator.Thumbnails;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -18,24 +25,33 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 
 @Service
 public class PhotoThumbnailService {
+    private static final int MAX_PENDING_THUMBNAILS = 500;
     private final JsonLogger log = JsonLogger.getLogger(getClass(), "photo-library");
+    private final ConcurrentHashMap<UUID, CompletableFuture<byte[]>> activeThumbnails = new ConcurrentHashMap<>();
+    private final Object queueAdmissionLock = new Object();
 
     private final FileServiceManager fileServiceManager;
     private final FileDiskStorageService fileDiskStorageService;
     private final FileDBStorageService fileDBStorageService;
+    private final RabbitTemplate rabbitTemplate;
 
     @Value("${photo-library.file-storage-relative-path:/Photo Library}")
     private String photoRelativePath;
 
     public PhotoThumbnailService(FileServiceManager fileServiceManager,
                                  FileDiskStorageService fileDiskStorageService,
-                                 FileDBStorageService fileDBStorageService) {
+                                 FileDBStorageService fileDBStorageService,
+                                 RabbitTemplate rabbitTemplate) {
         this.fileServiceManager = fileServiceManager;
         this.fileDiskStorageService = fileDiskStorageService;
         this.fileDBStorageService = fileDBStorageService;
+        this.rabbitTemplate = rabbitTemplate;
     }
 
     private String getNormalizedPhotoPath() {
@@ -148,6 +164,61 @@ public class PhotoThumbnailService {
             return null;
         }
 
+        String username = SecurityContextHolder.getContext().getAuthentication().getName();
+        return submitThumbnailJob(new PhotoThumbnailJob(photoId, username, sourceFile.getAbsolutePath(), null));
+    }
+
+    private byte[] submitThumbnailJob(PhotoThumbnailJob job) {
+        CompletableFuture<byte[]> task;
+        synchronized (queueAdmissionLock) {
+            CompletableFuture<byte[]> existing = activeThumbnails.get(job.photoId());
+            if (existing != null) {
+                task = existing;
+            } else {
+                if (activeThumbnails.size() >= MAX_PENDING_THUMBNAILS) {
+                    throw thumbnailQueueFull();
+                }
+                task = new CompletableFuture<>();
+                activeThumbnails.put(job.photoId(), task);
+                try {
+                    rabbitTemplate.convertAndSend(PhotoThumbnailQueueConfig.QUEUE_NAME, job);
+                } catch (Exception publishError) {
+                    activeThumbnails.remove(job.photoId(), task);
+                    log.error("Could not enqueue thumbnail job for {}", job.photoId(), publishError);
+                    throw thumbnailQueueFull();
+                }
+            }
+        }
+        return awaitThumbnail(task);
+    }
+
+    public void processQueuedThumbnail(PhotoThumbnailJob job) {
+        CompletableFuture<byte[]> task = activeThumbnails.get(job.photoId());
+        try {
+            byte[] result;
+            if (job.thumbnailBytes() != null) {
+                saveOrUpdateThumbnail(job.photoId(), job.thumbnailBytes());
+                result = job.thumbnailBytes();
+            } else {
+                result = generateThumbnail(job.photoId(), new File(job.sourceFilePath()));
+            }
+            if (task != null) task.complete(result);
+        } catch (Throwable error) {
+            if (task != null) task.completeExceptionally(error);
+            log.error("Thumbnail queue job failed for {}", job.photoId(), error);
+        } finally {
+            if (task != null) activeThumbnails.remove(job.photoId(), task);
+        }
+    }
+
+    public void failQueuedThumbnail(UUID photoId, Throwable error) {
+        CompletableFuture<byte[]> task = activeThumbnails.remove(photoId);
+        if (task != null) task.completeExceptionally(error);
+        log.error("Could not process thumbnail queue job for {}", photoId, error);
+    }
+
+    private byte[] generateThumbnail(UUID photoId, File sourceFile) {
+
         String storagePath = getThumbnailStoragePath();
         String filename = photoId.toString() + ".jpg";
 
@@ -216,12 +287,36 @@ public class PhotoThumbnailService {
         }
     }
 
+    private byte[] awaitThumbnail(CompletableFuture<byte[]> task) {
+        try {
+            return task.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for photo thumbnail", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("Photo thumbnail generation failed", e.getCause());
+        }
+    }
+
+    private ResponseStatusException thumbnailQueueFull() {
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Thumbnail queue is full") {
+            @Override
+            public org.springframework.http.HttpHeaders getHeaders() {
+                HttpHeaders headers = new HttpHeaders();
+                headers.set("Retry-After", "30");
+                return headers;
+            }
+        };
+    }
+
     public byte[] getOrCreateThumbnail(UUID photoId, File sourceFile, Path ignoredLibraryRoot) {
         return getOrCreateThumbnail(photoId, sourceFile);
     }
 
     public void saveThumbnail(UUID photoId, byte[] thumbnailBytes) {
-        saveOrUpdateThumbnail(photoId, thumbnailBytes);
+        if (photoId == null || thumbnailBytes == null || thumbnailBytes.length == 0) return;
+        String username = SecurityContextHolder.getContext().getAuthentication().getName();
+        submitThumbnailJob(new PhotoThumbnailJob(photoId, username, null, thumbnailBytes));
     }
 
     public void saveThumbnail(UUID photoId, byte[] thumbnailBytes, Path ignoredLibraryRoot) {
