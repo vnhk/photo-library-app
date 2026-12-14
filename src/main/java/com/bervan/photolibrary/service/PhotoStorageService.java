@@ -366,6 +366,32 @@ public class PhotoStorageService {
                 .collect(Collectors.toList());
     }
 
+    public List<Integer> getPhotoYears(String albumId, String tag, MediaType mediaType, Boolean favorite, String query) {
+        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? cache().albumsById.get(albumId) : null;
+
+        return cache().itemsById.values().stream()
+                .filter(item -> {
+                    if (album != null && !isItemInAlbum(item, album)) return false;
+                    if (tag != null && !tag.isBlank()
+                            && (item.getTags() == null || item.getTags().stream().noneMatch(t -> t.equalsIgnoreCase(tag)))) return false;
+                    if (mediaType != null && item.getMediaType() != mediaType) return false;
+                    if (Boolean.TRUE.equals(favorite) && !item.isFavorite()) return false;
+                    if (query != null && !query.isBlank()) {
+                        String q = query.toLowerCase();
+                        boolean matchName = item.getFilename().toLowerCase().contains(q);
+                        boolean matchTag = item.getTags() != null && item.getTags().stream().anyMatch(t -> t.toLowerCase().contains(q));
+                        if (!matchName && !matchTag) return false;
+                    }
+                    return true;
+                })
+                .map(PhotoItem::getDateTaken)
+                .filter(Objects::nonNull)
+                .map(LocalDateTime::getYear)
+                .distinct()
+                .sorted(Comparator.reverseOrder())
+                .collect(Collectors.toList());
+    }
+
     public PhotoItem getPhotoById(UUID id) {
         return cache().itemsById.get(id);
     }

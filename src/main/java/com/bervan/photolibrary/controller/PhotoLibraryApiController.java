@@ -44,6 +44,17 @@ public class PhotoLibraryApiController {
         return ResponseEntity.ok(photoStorageService.getPhotos(albumId, tag, mediaType, favorite, query));
     }
 
+    @GetMapping("/years")
+    public ResponseEntity<List<Integer>> getPhotoYears(
+            @RequestParam(required = false) String albumId,
+            @RequestParam(required = false) String tag,
+            @RequestParam(required = false) MediaType mediaType,
+            @RequestParam(required = false) Boolean favorite,
+            @RequestParam(required = false) String query
+    ) {
+        return ResponseEntity.ok(photoStorageService.getPhotoYears(albumId, tag, mediaType, favorite, query));
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<PhotoItem> getPhotoById(@PathVariable UUID id) {
         PhotoItem item = photoStorageService.getPhotoById(id);
