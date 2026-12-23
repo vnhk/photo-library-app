@@ -5,11 +5,13 @@ import com.bervan.logging.JsonLogger;
 import com.bervan.photolibrary.model.MediaType;
 import com.bervan.photolibrary.model.PhotoAlbum;
 import com.bervan.photolibrary.model.PhotoItem;
+import com.bervan.photolibrary.model.PhotoTagFilter;
 import com.bervan.photolibrary.service.PhotoStorageService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -36,23 +38,27 @@ public class PhotoLibraryApiController {
     @GetMapping
     public ResponseEntity<List<PhotoItem>> getPhotos(
             @RequestParam(required = false) String albumId,
-            @RequestParam(required = false) String tag,
+            @RequestParam MultiValueMap<String, String> params,
+            @RequestParam(defaultValue = "ALL") PhotoTagFilter.Match tagMatch,
             @RequestParam(required = false) MediaType mediaType,
             @RequestParam(required = false) Boolean favorite,
             @RequestParam(required = false) String query
     ) {
-        return ResponseEntity.ok(photoStorageService.getPhotos(albumId, tag, mediaType, favorite, query));
+        return ResponseEntity.ok(photoStorageService.getPhotos(albumId,
+                new PhotoTagFilter(params.get("tag"), tagMatch), mediaType, favorite, query));
     }
 
     @GetMapping("/years")
     public ResponseEntity<List<Integer>> getPhotoYears(
             @RequestParam(required = false) String albumId,
-            @RequestParam(required = false) String tag,
+            @RequestParam MultiValueMap<String, String> params,
+            @RequestParam(defaultValue = "ALL") PhotoTagFilter.Match tagMatch,
             @RequestParam(required = false) MediaType mediaType,
             @RequestParam(required = false) Boolean favorite,
             @RequestParam(required = false) String query
     ) {
-        return ResponseEntity.ok(photoStorageService.getPhotoYears(albumId, tag, mediaType, favorite, query));
+        return ResponseEntity.ok(photoStorageService.getPhotoYears(albumId,
+                new PhotoTagFilter(params.get("tag"), tagMatch), mediaType, favorite, query));
     }
 
     @GetMapping("/{id}")
@@ -158,7 +164,7 @@ public class PhotoLibraryApiController {
             response.setStatus(HttpStatus.NOT_FOUND.value());
             return;
         }
-        List<PhotoItem> items = photoStorageService.getPhotos(id, null, null, null, null);
+        List<PhotoItem> items = photoStorageService.getPhotos(id, new PhotoTagFilter(List.of(), PhotoTagFilter.Match.ALL), null, null, null);
         String safeName = (album.getName() != null ? album.getName() : "album").replaceAll("[^a-zA-Z0-9._-]", "_");
         response.setContentType("application/zip");
         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeName + ".zip\"");

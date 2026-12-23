@@ -26,6 +26,7 @@ import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @Service
 public class PhotoStorageService {
@@ -341,49 +342,29 @@ public class PhotoStorageService {
 
     // Public API query methods
 
-    public List<PhotoItem> getPhotos(String albumId, String tag, MediaType mediaType, Boolean favorite, String query) {
-        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? cache().albumsById.get(albumId) : null;
+    private Stream<PhotoItem> matchingPhotos(String albumId, PhotoTagFilter tags, MediaType mediaType,
+                                             Boolean favorite, String query) {
+        OwnerCache ownerCache = cache();
+        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? ownerCache.albumsById.get(albumId) : null;
+        String search = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        return ownerCache.itemsById.values().stream()
+                .filter(item -> album == null || isItemInAlbum(item, album))
+                .filter(item -> mediaType == null || item.getMediaType() == mediaType)
+                .filter(item -> !Boolean.TRUE.equals(favorite) || item.isFavorite())
+                .filter(item -> tags.matches(item.getTags()))
+                .filter(item -> search.isBlank() || item.getFilename().toLowerCase(Locale.ROOT).contains(search)
+                        || (item.getTags() != null && item.getTags().stream()
+                        .anyMatch(tag -> tag.toLowerCase(Locale.ROOT).contains(search))));
+    }
 
-        return cache().itemsById.values().stream()
-                .filter(item -> {
-                    if (album != null && !isItemInAlbum(item, album)) return false;
-                    if (tag != null && !tag.isBlank()) {
-                        if (item.getTags() == null || item.getTags().stream().noneMatch(t -> t.equalsIgnoreCase(tag))) {
-                            return false;
-                        }
-                    }
-                    if (mediaType != null && item.getMediaType() != mediaType) return false;
-                    if (Boolean.TRUE.equals(favorite) && !item.isFavorite()) return false;
-                    if (query != null && !query.isBlank()) {
-                        String q = query.toLowerCase();
-                        boolean matchName = item.getFilename().toLowerCase().contains(q);
-                        boolean matchTag = item.getTags() != null && item.getTags().stream().anyMatch(t -> t.toLowerCase().contains(q));
-                        if (!matchName && !matchTag) return false;
-                    }
-                    return true;
-                })
+    public List<PhotoItem> getPhotos(String albumId, PhotoTagFilter tags, MediaType mediaType, Boolean favorite, String query) {
+        return matchingPhotos(albumId, tags, mediaType, favorite, query)
                 .sorted(Comparator.comparing(PhotoItem::getDateTaken, Comparator.nullsLast(Comparator.reverseOrder())))
                 .collect(Collectors.toList());
     }
 
-    public List<Integer> getPhotoYears(String albumId, String tag, MediaType mediaType, Boolean favorite, String query) {
-        PhotoAlbum album = (albumId != null && !albumId.isBlank()) ? cache().albumsById.get(albumId) : null;
-
-        return cache().itemsById.values().stream()
-                .filter(item -> {
-                    if (album != null && !isItemInAlbum(item, album)) return false;
-                    if (tag != null && !tag.isBlank()
-                            && (item.getTags() == null || item.getTags().stream().noneMatch(t -> t.equalsIgnoreCase(tag)))) return false;
-                    if (mediaType != null && item.getMediaType() != mediaType) return false;
-                    if (Boolean.TRUE.equals(favorite) && !item.isFavorite()) return false;
-                    if (query != null && !query.isBlank()) {
-                        String q = query.toLowerCase();
-                        boolean matchName = item.getFilename().toLowerCase().contains(q);
-                        boolean matchTag = item.getTags() != null && item.getTags().stream().anyMatch(t -> t.toLowerCase().contains(q));
-                        if (!matchName && !matchTag) return false;
-                    }
-                    return true;
-                })
+    public List<Integer> getPhotoYears(String albumId, PhotoTagFilter tags, MediaType mediaType, Boolean favorite, String query) {
+        return matchingPhotos(albumId, tags, mediaType, favorite, query)
                 .map(PhotoItem::getDateTaken)
                 .filter(Objects::nonNull)
                 .map(LocalDateTime::getYear)
