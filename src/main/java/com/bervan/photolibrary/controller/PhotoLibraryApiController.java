@@ -133,28 +133,7 @@ public class PhotoLibraryApiController {
 
     @PostMapping(value = "/download-zip")
     public void downloadZip(@RequestBody List<UUID> ids, HttpServletResponse response) throws IOException {
-        response.setContentType("application/zip");
-        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"photos_" + System.currentTimeMillis() + ".zip\"");
-        try (ZipOutputStream zos = new ZipOutputStream(response.getOutputStream())) {
-            Set<String> usedNames = new HashSet<>();
-            if (ids != null) {
-                for (UUID id : ids) {
-                    File file = photoStorageService.getPhysicalFile(id);
-                    if (file != null && file.exists()) {
-                        String entryName = file.getName();
-                        int counter = 1;
-                        while (usedNames.contains(entryName)) {
-                            entryName = counter + "_" + file.getName();
-                            counter++;
-                        }
-                        usedNames.add(entryName);
-                        zos.putNextEntry(new ZipEntry(entryName));
-                        Files.copy(file.toPath(), zos);
-                        zos.closeEntry();
-                    }
-                }
-            }
-        }
+        writeZip(response, "photos_" + System.currentTimeMillis(), ids == null ? List.of() : ids);
     }
 
     @GetMapping(value = "/albums/{id}/download-zip")
@@ -166,24 +145,25 @@ public class PhotoLibraryApiController {
         }
         List<PhotoItem> items = photoStorageService.getPhotos(id, new PhotoTagFilter(List.of(), PhotoTagFilter.Match.ALL), null, null, null);
         String safeName = (album.getName() != null ? album.getName() : "album").replaceAll("[^a-zA-Z0-9._-]", "_");
+        writeZip(response, safeName, items.stream().map(PhotoItem::getId).toList());
+    }
+
+    private void writeZip(HttpServletResponse response, String name, List<UUID> ids) throws IOException {
         response.setContentType("application/zip");
-        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + safeName + ".zip\"");
-        try (ZipOutputStream zos = new ZipOutputStream(response.getOutputStream())) {
+        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + name + ".zip\"");
+        try (ZipOutputStream zip = new ZipOutputStream(response.getOutputStream())) {
             Set<String> usedNames = new HashSet<>();
-            for (PhotoItem item : items) {
-                File file = photoStorageService.getPhysicalFile(item.getId());
-                if (file != null && file.exists()) {
-                    String entryName = file.getName();
-                    int counter = 1;
-                    while (usedNames.contains(entryName)) {
-                        entryName = counter + "_" + file.getName();
-                        counter++;
-                    }
-                    usedNames.add(entryName);
-                    zos.putNextEntry(new ZipEntry(entryName));
-                    Files.copy(file.toPath(), zos);
-                    zos.closeEntry();
+            for (UUID id : ids) {
+                File file = photoStorageService.getPhysicalFile(id);
+                if (file == null || !file.exists()) continue;
+                String entryName = file.getName();
+                int counter = 1;
+                while (!usedNames.add(entryName)) {
+                    entryName = counter++ + "_" + file.getName();
                 }
+                zip.putNextEntry(new ZipEntry(entryName));
+                Files.copy(file.toPath(), zip);
+                zip.closeEntry();
             }
         }
     }
