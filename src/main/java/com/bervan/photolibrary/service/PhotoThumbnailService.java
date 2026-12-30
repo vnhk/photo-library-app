@@ -9,14 +9,12 @@ import com.bervan.logging.JsonLogger;
 import com.bervan.photolibrary.model.PhotoThumbnailResult;
 import com.bervan.photolibrary.queue.PhotoThumbnailJob;
 import com.bervan.photolibrary.queue.PhotoThumbnailQueueConfig;
-import net.coobird.thumbnailator.Thumbnails;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -40,6 +38,8 @@ public class PhotoThumbnailService {
     private final FileDiskStorageService fileDiskStorageService;
     private final FileDBStorageService fileDBStorageService;
     private final RabbitTemplate rabbitTemplate;
+    private final PhotoPreview renderer;
+    private final java.util.Map<UUID, Long> failedUntil = new ConcurrentHashMap<>();
 
     @Value("${photo-library.file-storage-relative-path:/Photo Library}")
     private String photoRelativePath;
@@ -47,11 +47,12 @@ public class PhotoThumbnailService {
     public PhotoThumbnailService(FileServiceManager fileServiceManager,
                                  FileDiskStorageService fileDiskStorageService,
                                  FileDBStorageService fileDBStorageService,
-                                 RabbitTemplate rabbitTemplate) {
+                                 RabbitTemplate rabbitTemplate, PhotoPreview renderer) {
         this.fileServiceManager = fileServiceManager;
         this.fileDiskStorageService = fileDiskStorageService;
         this.fileDBStorageService = fileDBStorageService;
         this.rabbitTemplate = rabbitTemplate;
+        this.renderer = renderer;
     }
 
     private String getNormalizedPhotoPath() {
@@ -87,86 +88,32 @@ public class PhotoThumbnailService {
         }
     }
 
-    private static final java.util.Set<String> VIDEO_EXTENSIONS = java.util.Set.of(
-            "mov", "mp4", "webm", "mkv", "avi", "m4v"
-    );
-
-    private static final java.util.Set<String> HEIC_EXTENSIONS = java.util.Set.of(
-            "heic", "heif", "hif"
-    );
-
-    private boolean isVideoFile(File file) {
-        if (file == null) return false;
-        String name = file.getName().toLowerCase();
-        int idx = name.lastIndexOf('.');
-        if (idx < 0) return false;
-        return VIDEO_EXTENSIONS.contains(name.substring(idx + 1));
-    }
-
-    private boolean isHeicFile(File file) {
-        if (file == null) return false;
-        String name = file.getName().toLowerCase();
-        int idx = name.lastIndexOf('.');
-        if (idx < 0) return false;
-        return HEIC_EXTENSIONS.contains(name.substring(idx + 1));
-    }
-
-    private byte[] tryGenerateVideoThumbnailWithFfmpeg(File videoFile) {
-        try {
-            Process process = new ProcessBuilder(
-                    "ffmpeg", "-ss", "00:00:00.500", "-i", videoFile.getAbsolutePath(),
-                    "-vf", "scale=420:420:force_original_aspect_ratio=decrease",
-                    "-vframes", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"
-            ).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-
-            try (var is = process.getInputStream()) {
-                byte[] bytes = is.readAllBytes();
-                int exitCode = process.waitFor();
-                if (exitCode == 0 && bytes.length > 0) {
-                    log.info("Extracted video thumbnail via ffmpeg for: {}", videoFile.getName());
-                    return bytes;
-                }
-            }
-        } catch (Exception ignored) {
-            // ffmpeg not installed or not in PATH, will fall back to client-side capture
+    byte[] preview(UUID id, File source) {
+        byte[] bytes = renderer.jpeg(source, 2048);
+        if (bytes == null) {
+            log.warn("Preview unavailable for indexed media id={} extension={} reason=decode-failed",
+                    id, PhotoFormats.extension(source.getName()));
         }
-        return null;
-    }
-
-    private byte[] tryGenerateImageThumbnailWithFfmpeg(File imageFile) {
-        try {
-            Process process = new ProcessBuilder(
-                    "ffmpeg", "-i", imageFile.getAbsolutePath(),
-                    "-vf", "scale=420:420:force_original_aspect_ratio=decrease",
-                    "-vframes", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "-"
-            ).redirectError(ProcessBuilder.Redirect.DISCARD).start();
-
-            try (var is = process.getInputStream()) {
-                byte[] bytes = is.readAllBytes();
-                int exitCode = process.waitFor();
-                if (exitCode == 0 && bytes.length > 0) {
-                    log.info("Extracted image thumbnail via ffmpeg for: {}", imageFile.getName());
-                    return bytes;
-                }
-            }
-        } catch (Exception ignored) {
-            // ffmpeg not installed or not in PATH, will fall back
-        }
-        return null;
+        return bytes;
     }
 
     public PhotoThumbnailResult getOrQueueThumbnail(UUID photoId, File sourceFile) {
         if (photoId == null || sourceFile == null || !sourceFile.exists()) {
             return PhotoThumbnailResult.notFound(photoId);
         }
-        // AppleDouble sidecars store macOS metadata, not image content.
-        if (sourceFile.getName().startsWith("._")) {
+        if (PhotoFormats.exclusion(null, sourceFile.getName()) != null) {
             return PhotoThumbnailResult.notFound(photoId);
         }
 
         byte[] existing = loadExistingThumbnail(photoId);
         if (existing != null) return PhotoThumbnailResult.ready(photoId, existing);
 
+        Long until = failedUntil.get(photoId);
+        if (until != null) {
+            if (until > System.currentTimeMillis())
+                return new PhotoThumbnailResult(photoId, PhotoThumbnailResult.Status.REJECTED, null, null);
+            failedUntil.remove(photoId, until);
+        }
         String username = SecurityContextHolder.getContext().getAuthentication().getName();
         synchronized (queueAdmissionLock) {
             if (activeThumbnails.contains(photoId)) return PhotoThumbnailResult.pending(photoId, estimateRetryAfterSeconds());
@@ -216,7 +163,9 @@ public class PhotoThumbnailService {
         try {
             byte[] result = generateThumbnail(job.photoId(), new File(job.sourceFilePath()));
             if (result == null || result.length == 0) {
-                log.warn("Thumbnail generation produced no result for {}", job.photoId());
+                failedUntil.put(job.photoId(), System.currentTimeMillis() + 300_000);
+                log.warn("Thumbnail unavailable for indexed media id={} extension={} reason=decode-failed",
+                        job.photoId(), PhotoFormats.extension(new File(job.sourceFilePath()).getName()));
             }
         } catch (Throwable error) {
             log.error("Thumbnail queue job failed for {}", job.photoId(), error);
@@ -266,46 +215,9 @@ public class PhotoThumbnailService {
                 }
             }
 
-            if (isVideoFile(sourceFile)) {
-                byte[] ffmpegThumb = tryGenerateVideoThumbnailWithFfmpeg(sourceFile);
-                if (ffmpegThumb != null && ffmpegThumb.length > 0) {
-                    saveOrUpdateThumbnail(photoId, ffmpegThumb);
-                    return ffmpegThumb;
-                }
-                return null;
-            }
-
-            if (isHeicFile(sourceFile)) {
-                byte[] heicThumb = tryGenerateImageThumbnailWithFfmpeg(sourceFile);
-                if (heicThumb != null && heicThumb.length > 0) {
-                    saveOrUpdateThumbnail(photoId, heicThumb);
-                    return heicThumb;
-                }
-                return null;
-            }
-
-            try {
-                // Generate thumbnail using Thumbnailator for standard images
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                Thumbnails.of(sourceFile)
-                        .size(420, 420)
-                        .outputFormat("jpg")
-                        .outputQuality(0.82)
-                        .toOutputStream(baos);
-
-                byte[] generated = baos.toByteArray();
-                saveOrUpdateThumbnail(photoId, generated);
-                return generated;
-            } catch (Exception e) {
-                // Fallback to ffmpeg for other image types not supported by ImageIO (e.g. webp, tiff)
-                byte[] ffmpegFallback = tryGenerateImageThumbnailWithFfmpeg(sourceFile);
-                if (ffmpegFallback != null && ffmpegFallback.length > 0) {
-                    saveOrUpdateThumbnail(photoId, ffmpegFallback);
-                    return ffmpegFallback;
-                }
-                log.warn("Failed to generate thumbnail for {}: {}", photoId, e.getMessage());
-                return null;
-            }
+            byte[] generated = renderer.jpeg(sourceFile, 420);
+            if (generated != null) saveOrUpdateThumbnail(photoId, generated);
+            return generated;
         } catch (Exception e) {
             log.warn("Failed to generate thumbnail for {}: {}", photoId, e.getMessage());
             return null;
@@ -356,6 +268,7 @@ public class PhotoThumbnailService {
 
     public void evict(UUID photoId) {
         if (photoId == null) return;
+        failedUntil.remove(photoId);
         String storagePath = getThumbnailStoragePath();
         String filename = photoId.toString() + ".jpg";
         try {

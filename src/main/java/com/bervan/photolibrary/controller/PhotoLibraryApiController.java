@@ -7,6 +7,8 @@ import com.bervan.photolibrary.model.PhotoAlbum;
 import com.bervan.photolibrary.model.PhotoItem;
 import com.bervan.photolibrary.model.PhotoTagFilter;
 import com.bervan.photolibrary.service.PhotoStorageService;
+import com.bervan.photolibrary.service.PhotoFormats;
+import com.bervan.photolibrary.service.PhotoUploadException;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -48,6 +50,11 @@ public class PhotoLibraryApiController {
                 new PhotoTagFilter(params.get("tag"), tagMatch), mediaType, favorite, query));
     }
 
+    @GetMapping("/formats")
+    public List<String> acceptedExtensions() {
+        return PhotoFormats.extensions();
+    }
+
     @GetMapping("/years")
     public ResponseEntity<List<Integer>> getPhotoYears(
             @RequestParam(required = false) String albumId,
@@ -72,17 +79,25 @@ public class PhotoLibraryApiController {
     public ResponseEntity<StreamingResponseBody> getFile(
             @PathVariable UUID id,
             @RequestHeader(value = "Range", required = false) String rangeHeader,
-            @RequestParam(value = "download", required = false) Boolean download
+            @RequestParam(value = "download", required = false) Boolean download,
+            @RequestParam(value = "preview", defaultValue = "false") boolean preview
     ) {
         File file = photoStorageService.getPhysicalFile(id);
         if (file == null || !file.exists()) {
             return ResponseEntity.notFound().build();
         }
 
+        if (preview && !Boolean.TRUE.equals(download)) {
+            byte[] bytes = photoStorageService.preview(id, file);
+            if (bytes == null) return ResponseEntity.unprocessableEntity().build();
+            return ResponseEntity.ok().contentType(org.springframework.http.MediaType.IMAGE_JPEG)
+                    .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                    .contentLength(bytes.length).body(output -> output.write(bytes));
+        }
+
         long fileSize = file.length();
         String filename = file.getName();
-        String lowerName = filename.toLowerCase();
-        org.springframework.http.MediaType mediaType = resolveMediaType(lowerName);
+        var mediaType = org.springframework.http.MediaType.parseMediaType(PhotoFormats.mime(filename));
 
         String disposition = Boolean.TRUE.equals(download)
                 ? "attachment; filename=\"" + filename + "\""
@@ -177,7 +192,7 @@ public class PhotoLibraryApiController {
 
 
     @PostMapping("/upload")
-    public ResponseEntity<PhotoItem> uploadPhoto(
+    public ResponseEntity<?> uploadPhoto(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "folder", required = false) String folder,
             @RequestParam(value = "tags", required = false) List<String> tags
@@ -185,10 +200,14 @@ public class PhotoLibraryApiController {
         try {
             Set<String> tagSet = (tags != null) ? new HashSet<>(tags) : new HashSet<>();
             PhotoItem created = photoStorageService.uploadPhoto(file, folder, tagSet);
+            if (created == null || created.getId() == null)
+                return ResponseEntity.unprocessableEntity().body(Map.of("message", "The file was not indexed."));
             return ResponseEntity.ok(created);
+        } catch (PhotoUploadException e) {
+            return ResponseEntity.status(e.status()).body(Map.of("message", e.getMessage()));
         } catch (Exception e) {
             log.error("Failed to upload photo", e);
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return ResponseEntity.internalServerError().body(Map.of("message", "Could not save this file."));
         }
     }
 
@@ -261,20 +280,5 @@ public class PhotoLibraryApiController {
     public ResponseEntity<Void> reloadLibrary() {
         photoStorageService.reloadLibrary();
         return ResponseEntity.ok().build();
-    }
-
-    private org.springframework.http.MediaType resolveMediaType(String filename) {
-        if (filename == null) return org.springframework.http.MediaType.APPLICATION_OCTET_STREAM;
-        String fn = filename.toLowerCase();
-        if (fn.endsWith(".jpg") || fn.endsWith(".jpeg")) return org.springframework.http.MediaType.IMAGE_JPEG;
-        if (fn.endsWith(".png")) return org.springframework.http.MediaType.IMAGE_PNG;
-        if (fn.endsWith(".webp")) return org.springframework.http.MediaType.parseMediaType("image/webp");
-        if (fn.endsWith(".heic") || fn.endsWith(".heif")) return org.springframework.http.MediaType.parseMediaType("image/heic");
-        if (fn.endsWith(".gif")) return org.springframework.http.MediaType.IMAGE_GIF;
-        if (fn.endsWith(".mp4")) return org.springframework.http.MediaType.parseMediaType("video/mp4");
-        if (fn.endsWith(".webm")) return org.springframework.http.MediaType.parseMediaType("video/webm");
-        if (fn.endsWith(".mov")) return org.springframework.http.MediaType.parseMediaType("video/quicktime");
-        if (fn.endsWith(".mkv")) return org.springframework.http.MediaType.parseMediaType("video/x-matroska");
-        return org.springframework.http.MediaType.APPLICATION_OCTET_STREAM;
     }
 }

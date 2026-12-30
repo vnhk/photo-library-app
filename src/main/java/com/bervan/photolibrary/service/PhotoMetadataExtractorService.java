@@ -13,7 +13,6 @@ import com.drew.metadata.mp4.media.Mp4VideoDirectory;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
 import java.io.File;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -107,11 +106,17 @@ public class PhotoMetadataExtractorService {
 
         // Fallback for photo width/height via ImageIO
         if (mediaType == MediaType.PHOTO && (width == null || height == null)) {
-            try {
-                BufferedImage bimg = ImageIO.read(file);
-                if (bimg != null) {
-                    width = bimg.getWidth();
-                    height = bimg.getHeight();
+            try (var input = ImageIO.createImageInputStream(file)) {
+                var readers = ImageIO.getImageReaders(input);
+                if (readers.hasNext()) {
+                    var reader = readers.next();
+                    try {
+                        reader.setInput(input);
+                        width = reader.getWidth(0);
+                        height = reader.getHeight(0);
+                    } finally {
+                        reader.dispose();
+                    }
                 }
             } catch (Exception ignored) {}
         }

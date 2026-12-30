@@ -2,6 +2,7 @@ package com.bervan.photolibrary.service;
 
 import com.bervan.filestorage.model.BervanMockMultiPartFile;
 import com.bervan.filestorage.model.Metadata;
+import com.bervan.filestorage.model.UploadResponse;
 import com.bervan.filestorage.service.FileDBStorageService;
 import com.bervan.filestorage.service.FileDiskStorageService;
 import com.bervan.filestorage.service.FileServiceManager;
@@ -14,6 +15,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -46,13 +48,6 @@ public class PhotoStorageService {
     private final ThreadLocal<User> startupOwner = new ThreadLocal<>();
     private final FileStorageOwnerService ownerService;
     private final StartupMetadataLoader startupMetadataLoader;
-
-    private static final Set<String> PHOTO_EXTENSIONS = Set.of(
-            "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "tiff"
-    );
-    private static final Set<String> VIDEO_EXTENSIONS = Set.of(
-            "mp4", "mov", "webm", "mkv", "avi", "m4v"
-    );
 
     public PhotoStorageService(FileServiceManager fileServiceManager,
                                FileDiskStorageService fileDiskStorageService,
@@ -106,17 +101,11 @@ public class PhotoStorageService {
         return path.endsWith("/") ? path : path + "/";
     }
 
-    private boolean isThumbnailStoragePath(String path) {
-        if (path == null) return false;
-        // Thumbnails are internal cache files and must not appear as library media.
-        return Arrays.stream(path.replace('\\', '/').split("/"))
-                .anyMatch(segment -> ".thumbnails".equalsIgnoreCase(segment));
-    }
-
     public synchronized void reloadLibrary() {
         log.info("Loading Photo Library metadata from database: {}", getPhotoRelativePath());
+        PhotoLoadReport report = new PhotoLoadReport();
+        Map<User, List<Metadata>> grouped = startupMetadataLoader.load(getPhotoRelativePath(), report::error);
         cachesByOwner.clear();
-        Map<User, List<Metadata>> grouped = startupMetadataLoader.load(getPhotoRelativePath());
         for (Map.Entry<User, List<Metadata>> ownerEntry : grouped.entrySet()) {
             User owner = ownerEntry.getKey();
             startupOwner.set(owner);
@@ -124,21 +113,17 @@ public class PhotoStorageService {
                 OwnerCache ownerCache = cache();
                 loadLibraryData(owner.getUsername());
                 for (Metadata metadata : ownerEntry.getValue()) {
-                    if (metadata.isDirectory()
-                            || "library-data.json".equalsIgnoreCase(metadata.getFilename())
-                            || isThumbnailStoragePath(metadata.getPath())) continue;
-                    // AppleDouble sidecars store macOS metadata, not image or video content.
-                    if (metadata.getFilename() != null && metadata.getFilename().startsWith("._")) {
+                    String reason = metadata.isDirectory() ? "directory"
+                            : PhotoFormats.exclusion(metadata.getPath(), metadata.getFilename());
+                    if (reason != null) {
+                        report.skip(metadata, reason);
                         continue;
                     }
-                    String extension = getExtension(metadata.getFilename()).toLowerCase();
-                    if (!PHOTO_EXTENSIONS.contains(extension) && !VIDEO_EXTENSIONS.contains(extension)) continue;
                     try {
-                        Path physicalFile = fileDiskStorageService.getFile(
-                                metadata.getPath() + metadata.getFilename(), owner.getUsername());
-                        indexFile(physicalFile, metadata.getPath(), metadata);
+                        report.indexed(indexFile(metadata));
                     } catch (Exception e) {
-                        log.error("Skipping photo metadata {} for storage owner {}: {}", metadata.getId(), owner.getUsername(), e.getMessage(), e);
+                        report.error(metadata, "index-failed");
+                        log.error("Failed to index photo {}", metadata.getId(), e);
                     }
                 }
                 refreshAlbums();
@@ -151,36 +136,18 @@ public class PhotoStorageService {
                 startupOwner.remove();
             }
         }
+        log.info(report.summary());
     }
 
-    private void indexFile(Path file, String storagePath) {
-        if (isThumbnailStoragePath(storagePath)) return;
-        String filename = file.getFileName().toString();
-        if (filename.startsWith("._")) return;
-        String ext = getExtension(filename).toLowerCase();
-
-        MediaType mediaType = null;
-        if (PHOTO_EXTENSIONS.contains(ext)) {
-            mediaType = MediaType.PHOTO;
-        } else if (VIDEO_EXTENSIONS.contains(ext)) {
-            mediaType = MediaType.VIDEO;
-        }
-        if (mediaType == null) return;
-
-        Metadata meta = ensureFileMetadata(storagePath, filename, ext, file);
-        if (meta == null || meta.getId() == null) return;
-        indexFile(file, storagePath, meta);
-    }
-
-    private void indexFile(Path file, String storagePath, Metadata meta) {
-        if (isThumbnailStoragePath(storagePath)) return;
+    private PhotoItem indexFile(Metadata meta) throws IOException {
         String filename = meta.getFilename();
-        if (filename != null && filename.startsWith("._")) return;
-        String ext = getExtension(filename).toLowerCase();
-        MediaType mediaType = PHOTO_EXTENSIONS.contains(ext) ? MediaType.PHOTO
-                : VIDEO_EXTENSIONS.contains(ext) ? MediaType.VIDEO : null;
-        if (mediaType == null || meta.getId() == null) return;
-
+        String storagePath = meta.getPath();
+        String ext = PhotoFormats.extension(filename);
+        MediaType mediaType = PhotoFormats.type(filename);
+        if (meta.getId() == null || mediaType == null || PhotoFormats.exclusion(storagePath, filename) != null)
+            throw new IOException("Missing media metadata");
+        Path file = fileDiskStorageService.getFile(storagePath + filename, cache().owner.getUsername());
+        if (!Files.isRegularFile(file)) throw new IOException("Missing media file");
         UUID id = meta.getId();
         PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().getOrDefault(id.toString(), new PhotoCustomMetadata());
 
@@ -228,25 +195,7 @@ public class PhotoStorageService {
                 .build();
 
         cache().itemsById.put(id, item);
-    }
-
-    private Metadata ensureFileMetadata(String storagePath, String filename, String ext, Path file) {
-        String cleanPath = ensureStoragePathEndsWithSlash(storagePath);
-        try {
-            List<Metadata> found = fileDBStorageService.loadByPathAndFilename(cleanPath, filename);
-            if (!found.isEmpty()) {
-                return found.get(0);
-            }
-            long size = Files.size(file);
-            Metadata m = new Metadata(UUID.randomUUID(), cleanPath, filename, ext, false);
-            m.setFileSize(size);
-            m.setCreateDate(LocalDateTime.now());
-            m.setModificationDate(LocalDateTime.now());
-            return fileDBStorageService.store(m);
-        } catch (Exception e) {
-            log.warn("Could not check/create metadata for {}{}: {}", cleanPath, filename, e.getMessage());
-            return null;
-        }
+        return item;
     }
 
     private void loadLibraryData(String ownerUsername) {
@@ -383,6 +332,10 @@ public class PhotoStorageService {
         return fileDiskStorageService.getFile(item.getPath() + item.getFilename(), cache().owner.getUsername()).toFile();
     }
 
+    public byte[] preview(UUID id, File file) {
+        return thumbnailService.preview(id, file);
+    }
+
     public List<PhotoThumbnailResult> getThumbnails(List<UUID> ids) {
         OwnerCache ownerCache = cache();
         return ids.stream().distinct().limit(10).map(id -> {
@@ -474,6 +427,12 @@ public class PhotoStorageService {
     }
 
     public synchronized PhotoItem uploadPhoto(MultipartFile file, String subFolder, Set<String> initialTags) throws IOException {
+        if (file == null || file.isEmpty() || file.getOriginalFilename() == null || file.getOriginalFilename().isBlank())
+            throw new PhotoUploadException(HttpStatus.BAD_REQUEST, "Choose a nonempty file with a name.");
+        String filename = sanitizeFileName(file.getOriginalFilename());
+        if (subFolder != null && Arrays.stream(subFolder.replace('\\', '/').split("/"))
+                .anyMatch(segment -> segment.equals("..") || segment.equals(".")))
+            throw new PhotoUploadException(HttpStatus.BAD_REQUEST, "Invalid album folder.");
         String targetStorage = getPhotoRelativePath();
         if (subFolder != null && !subFolder.isBlank()) {
             targetStorage = ensureStoragePathEndsWithSlash(targetStorage + "/" + subFolder.trim());
@@ -481,23 +440,33 @@ public class PhotoStorageService {
             targetStorage = ensureStoragePathEndsWithSlash(targetStorage);
         }
 
-        String filename = sanitizeFileName(file.getOriginalFilename());
-        BervanMockMultiPartFile mockFile = new BervanMockMultiPartFile(
-                filename, filename, file.getContentType(), new ByteArrayInputStream(file.getBytes())
-        );
-
-        var uploadResponse = fileServiceManager.save(mockFile, "Uploaded via Photo Library", targetStorage);
-        if (uploadResponse == null || uploadResponse.getMetadata() == null || uploadResponse.getMetadata().isEmpty()) {
-            throw new IOException("Failed to save file via FileServiceManager");
+        String excluded = PhotoFormats.exclusion(targetStorage, filename);
+        if (excluded != null) {
+            log.warn("Photo upload rejected file={} extension={} reason={}", filename, PhotoFormats.extension(filename), excluded);
+            throw new PhotoUploadException(HttpStatus.UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported format or internal library file. The file was not stored.");
+        }
+        UploadResponse uploadResponse;
+        try (var stream = file.getInputStream()) {
+            var upload = new BervanMockMultiPartFile(filename, filename, PhotoFormats.mime(filename), stream) {
+                // Storage checks size after consuming the stream. Keep large videos out of the heap.
+                @Override public long getSize() { return file.getSize(); }
+            };
+            uploadResponse = fileServiceManager.save(upload, "Uploaded via Photo Library", targetStorage);
+        }
+        PhotoItem created;
+        try {
+            if (uploadResponse == null || uploadResponse.getMetadata() == null) throw new IOException("Missing upload response");
+            Metadata saved = uploadResponse.getMetadata().stream().filter(m -> !m.isDirectory()).findFirst()
+                    .orElseThrow(() -> new IOException("No file metadata returned"));
+            created = indexFile(saved);
+        } catch (Exception e) {
+            log.error("Photo upload indexing failed file={} extension={} reason=index-failed", filename, PhotoFormats.extension(filename), e);
+            throw new PhotoUploadException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Indexing failed. Check storage and reload the library before retrying.");
         }
 
-        Metadata savedMeta = uploadResponse.getMetadata().get(0);
-        Path physicalPath = fileDiskStorageService.getFile(savedMeta.getPath() + savedMeta.getFilename());
-
-        indexFile(physicalPath, savedMeta.getPath());
-        PhotoItem created = cache().itemsById.get(savedMeta.getId());
-
-        if (created != null && initialTags != null && !initialTags.isEmpty()) {
+        if (initialTags != null && !initialTags.isEmpty()) {
             created.getTags().addAll(initialTags);
             PhotoCustomMetadata custom = cache().libraryData.getItemMetadata().computeIfAbsent(created.getId().toString(), k -> new PhotoCustomMetadata());
             custom.setTags(created.getTags());
@@ -533,13 +502,7 @@ public class PhotoStorageService {
         refreshAlbums();
     }
 
-    private String getExtension(String filename) {
-        int idx = filename.lastIndexOf('.');
-        return idx >= 0 ? filename.substring(idx + 1) : "";
-    }
-
     private String sanitizeFileName(String name) {
-        if (name == null || name.isBlank()) return "photo_" + System.currentTimeMillis() + ".jpg";
         return name.replaceAll("[^a-zA-Z0-9._\\-\\s]", "_").trim();
     }
 
